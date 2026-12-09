@@ -4,6 +4,9 @@ AI ASSISTED PROJECT + STILL A WORK IN PROGRESS
 
 A native Nintendo Switch homebrew launcher, installer, and ROM manager for Switch-available static recompilations, decompilations, and native ports.
 
+<img width="1280" height="720" alt="2026021219411900-BD0EB87287646F662EB9875856FE05AB" src="https://github.com/user-attachments/assets/4829c0bc-502c-4bc2-99e7-1c7dc5ee4fd3" />
+<img width="1280" height="720" alt="2026021219410900-BD0EB87287646F662EB9875856FE05AB" src="https://github.com/user-attachments/assets/f3be6a98-c71c-4da4-8ed8-7c790f15d283" />
+
 > **No game data or copyrighted assets are included.** RecompNX downloads open-source homebrew releases directly from their developers' GitHub repositories. You must supply your own legally dumped ROMs, disc images, or game files.
 
 ---
