@@ -1,0 +1,459 @@
+#include "catalog.hpp"
+#include "json.hpp"
+#include "logger.hpp"
+#include "net.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unordered_set>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+static constexpr const char* STATE_DIR = "sdmc:/switch/RecompNX";
+static constexpr const char* STATE_FILE = "sdmc:/switch/RecompNX/installed.json";
+static constexpr const char* CONFIG_FILE = "sdmc:/switch/RecompNX/config.json";
+static constexpr const char* CUSTOM_CATALOG = "sdmc:/switch/RecompNX/catalog.json";
+static constexpr const char* ROMFS_CATALOG = "romfs:/catalog.json";
+
+namespace {
+
+std::string strip_bom(std::string s) {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+    return s;
+}
+
+bool read_json_file(const std::string& path, json& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    try {
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        out = json::parse(strip_bom(std::move(content)));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string to_lower_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string sanitize_slug(const std::string& in) {
+    std::string out;
+    for (char c : in) {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        } else if (out.empty() || out.back() != '_') {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    while (!out.empty() && out.front() == '_') out.erase(out.begin());
+    return out;
+}
+
+std::string extract_attr(const std::string& tag, const std::string& attr) {
+    std::string key = attr + "=\"";
+    size_t p = tag.find(key);
+    if (p == std::string::npos) return "";
+    p += key.size();
+    size_t e = tag.find('"', p);
+    if (e == std::string::npos) return "";
+    return tag.substr(p, e - p);
+}
+
+std::string strip_html_tags(const std::string& s) {
+    std::string out;
+    bool in_tag = false;
+    for (char c : s) {
+        if (c == '<') { in_tag = true; continue; }
+        if (c == '>') { in_tag = false; continue; }
+        if (!in_tag) out.push_back(c);
+    }
+    return out;
+}
+
+std::string map_system(const std::string& origin) {
+    if (origin == "gamecube") return "GC";
+    if (origin == "wii-u") return "Wii U";
+    if (origin == "wii") return "Wii";
+    if (origin == "nintendo-64" || origin == "n64") return "N64";
+    if (origin == "xbox") return "Xbox";
+    if (origin == "xbox-360") return "X360";
+    if (origin == "pc-windows" || origin == "pc") return "PC";
+    if (origin == "android") return "Android";
+    if (origin == "ps1") return "PS1";
+    if (origin == "ps2") return "PS2";
+    if (origin == "psp") return "PSP";
+    if (origin == "dreamcast") return "DC";
+    std::string up = origin;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return up;
+}
+
+} // namespace
+
+bool Catalog::load() {
+    games_.clear();
+    json rom_j, cust_j;
+    bool has_rom = read_json_file(ROMFS_CATALOG, rom_j);
+    bool has_cust = fs::exists(CUSTOM_CATALOG) && read_json_file(CUSTOM_CATALOG, cust_j);
+
+    json j;
+    if (has_cust && has_rom) {
+        int rver = rom_j.value("catalog_version", 1);
+        int cver = cust_j.value("catalog_version", 1);
+        j = (cver >= rver && cust_j.contains("games") && cust_j["games"].is_array()) ? cust_j : rom_j;
+    } else if (has_cust) {
+        j = cust_j;
+    } else if (has_rom) {
+        j = rom_j;
+    } else {
+        return false;
+    }
+
+    if (!j.contains("games") || !j["games"].is_array()) {
+        return false;
+    }
+    for (const auto& item : j["games"]) {
+        GameEntry g;
+        g.id = item.value("id", "");
+        g.title = item.value("title", "");
+        g.project = item.value("project", "");
+        g.system = item.value("system", "");
+        g.kind = item.value("kind", "recomp");
+        g.repo = item.value("repo", "");
+        g.release_tag = item.value("release_tag", "latest");
+        g.asset_match = item.value("asset_match", "");
+        g.install_dir = item.value("install_dir", "");
+        g.nro_name = item.value("nro_name", "");
+        g.required_file = item.value("required_file", "");
+        g.required_md5 = item.value("required_md5", "");
+        g.rom_format = item.value("rom_format", "file");
+        g.required_hint = item.value("required_hint", "");
+        g.description = item.value("description", "");
+        g.installable = item.value("installable", true);
+        if (!g.id.empty() && !g.title.empty()) {
+            games_.push_back(std::move(g));
+        }
+    }
+
+    load_installed_state();
+    return true;
+}
+
+SyncResult Catalog::sync_remote() {
+    SyncResult sr;
+    std::error_code ec;
+    fs::create_directories(STATE_DIR, ec);
+
+    std::string custom_url;
+    json cfg;
+    if (read_json_file(CONFIG_FILE, cfg)) {
+        custom_url = cfg.value("catalog_url", "");
+    } else {
+        json def_cfg = {{"catalog_url", ""}};
+        std::ofstream cf(CONFIG_FILE);
+        if (cf.is_open()) cf << def_cfg.dump(2);
+    }
+
+    if (!custom_url.empty()) {
+        std::string body, err;
+        if (!net::fetch_text(custom_url, body, err)) {
+            sr.message = "Catalog sync failed: " + err;
+            return sr;
+        }
+        try {
+            json j = json::parse(strip_bom(std::move(body)));
+            if (!j.contains("games") || !j["games"].is_array() || j["games"].empty()) {
+                sr.message = "Remote catalog JSON has no games array";
+                return sr;
+            }
+            json base_j;
+            int base_ver = read_json_file(ROMFS_CATALOG, base_j) ? base_j.value("catalog_version", 1) : 1;
+            if (j.value("catalog_version", 1) < base_ver) {
+                j["catalog_version"] = base_ver;
+            }
+            std::ofstream out(CUSTOM_CATALOG);
+            out << j.dump(2);
+            out.close();
+            int prev = static_cast<int>(games_.size());
+            load();
+            sr.ok = true;
+            sr.total = static_cast<int>(games_.size());
+            sr.added = std::max(0, sr.total - prev);
+            sr.message = "Synced custom catalog: " + std::to_string(sr.total) + " games";
+            logger::log("Remote catalog synced from " + custom_url);
+            return sr;
+        } catch (...) {
+            sr.message = "Invalid JSON from catalog_url";
+            return sr;
+        }
+    }
+
+    // Live sync from allrecomps.com/switch-ports/ merged on top of current catalog
+    std::string html, err;
+    if (!net::fetch_text("https://allrecomps.com/switch-ports/", html, err)) {
+        sr.message = "Sync failed: " + err;
+        return sr;
+    }
+
+    json base_j;
+    if (fs::exists(CUSTOM_CATALOG) && read_json_file(CUSTOM_CATALOG, base_j)) {
+        json rom_j;
+        if (read_json_file(ROMFS_CATALOG, rom_j)) {
+            if (base_j.value("catalog_version", 1) < rom_j.value("catalog_version", 1)) {
+                base_j = rom_j;
+            }
+        }
+    } else if (!read_json_file(ROMFS_CATALOG, base_j)) {
+        sr.message = "Cannot read base catalog";
+        return sr;
+    }
+
+    std::unordered_set<std::string> known_repos;
+    std::unordered_set<std::string> known_ids;
+    for (const auto& item : base_j["games"]) {
+        std::string r = to_lower_str(item.value("repo", ""));
+        if (!r.empty()) known_repos.insert(r);
+        std::string id = item.value("id", "");
+        if (!id.empty()) known_ids.insert(id);
+    }
+
+    int added = 0;
+    size_t pos = 0;
+    while ((pos = html.find("<div data-switch-entry", pos)) != std::string::npos) {
+        size_t tag_end = html.find('>', pos);
+        if (tag_end == std::string::npos) break;
+        std::string div_tag = html.substr(pos, tag_end - pos);
+
+        size_t card_end = html.find("</article>", tag_end);
+        if (card_end == std::string::npos) break;
+        std::string card_body = html.substr(tag_end + 1, card_end - (tag_end + 1));
+        pos = card_end + 10;
+
+        std::string repo_url = extract_attr(div_tag, "data-repository");
+        size_t gh_pos = repo_url.find("github.com/");
+        if (gh_pos == std::string::npos) continue;
+        std::string repo = repo_url.substr(gh_pos + 11);
+        while (!repo.empty() && repo.back() == '/') repo.pop_back();
+        if (repo.empty() || known_repos.count(to_lower_str(repo))) continue;
+
+        std::string origin = extract_attr(div_tag, "data-origin");
+        std::string tech = extract_attr(div_tag, "data-technique");
+
+        std::string title = repo;
+        size_t h3 = card_body.find("<h3");
+        if (h3 != std::string::npos) {
+            size_t h3_end = card_body.find("</h3>", h3);
+            if (h3_end != std::string::npos) {
+                title = strip_html_tags(card_body.substr(h3, h3_end - h3));
+            }
+        }
+
+        std::string slug = sanitize_slug(repo.substr(repo.find('/') + 1));
+        if (slug.empty()) slug = "port";
+        std::string final_id = slug;
+        int suffix = 2;
+        while (known_ids.count(final_id)) {
+            final_id = slug + "_" + std::to_string(suffix++);
+        }
+
+        known_repos.insert(to_lower_str(repo));
+        known_ids.insert(final_id);
+
+        std::string kind = (tech.find("recomp") != std::string::npos) ? "recomp"
+                         : ((tech.find("wrapper") != std::string::npos) ? "wrapper" : "decomp");
+
+        base_j["games"].push_back({
+            {"id", final_id},
+            {"title", title},
+            {"project", repo.substr(repo.find('/') + 1)},
+            {"system", map_system(origin)},
+            {"kind", kind},
+            {"repo", repo},
+            {"release_tag", "latest_any"},
+            {"asset_match", "switch"},
+            {"install_dir", "sdmc:/switch/" + final_id},
+            {"nro_name", final_id + ".nro"},
+            {"required_file", ""},
+            {"required_md5", ""},
+            {"rom_format", "file"},
+            {"required_hint", "Check " + repo + " README for required game files in sdmc:/switch/" + final_id + "/"},
+            {"description", "Discovered via AllRecomps live sync."},
+            {"installable", true}
+        });
+        added++;
+    }
+
+    if (added > 0) {
+        std::ofstream out(CUSTOM_CATALOG);
+        if (out.is_open()) {
+            out << base_j.dump(2);
+            out.close();
+        }
+        load();
+    }
+
+    sr.ok = true;
+    sr.added = added;
+    sr.total = static_cast<int>(games_.size());
+    sr.message = added > 0
+        ? ("Synced! Added " + std::to_string(added) + " new port(s) (" + std::to_string(sr.total) + " total)")
+        : ("Catalog up to date (" + std::to_string(sr.total) + " ports)");
+    logger::log(sr.message);
+    return sr;
+}
+
+void Catalog::load_installed_state() {
+    installed_.clear();
+    std::ifstream f(STATE_FILE);
+    if (!f.is_open()) {
+        return;
+    }
+    try {
+        json j;
+        f >> j;
+        if (!j.is_object()) {
+            return;
+        }
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (it.value().is_object()) {
+                InstalledInfo info;
+                info.version = it.value().value("version", "");
+                info.nro_path = it.value().value("nro_path", "");
+                installed_[it.key()] = std::move(info);
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void Catalog::save_installed_state() const {
+    std::error_code ec;
+    fs::create_directories(STATE_DIR, ec);
+
+    json j = json::object();
+    for (const auto& [id, info] : installed_) {
+        j[id] = {
+            {"version", info.version},
+            {"nro_path", info.nro_path}
+        };
+    }
+
+    std::ofstream f(STATE_FILE);
+    if (f.is_open()) {
+        f << j.dump(2);
+    }
+}
+
+namespace {
+
+bool is_valid_nro_file(const std::string& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return false;
+    std::uint64_t fsize = fs::file_size(path, ec);
+    if (ec || fsize < 0x20) return false;
+
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    unsigned char hdr[0x20]{};
+    size_t n = std::fread(hdr, 1, sizeof(hdr), f);
+    std::fclose(f);
+    if (n < sizeof(hdr)) return false;
+
+    if (hdr[0x10] != 'N' || hdr[0x11] != 'R' || hdr[0x12] != 'O' || hdr[0x13] != '0') {
+        return false;
+    }
+    std::uint32_t nro_size = static_cast<std::uint32_t>(hdr[0x18]) |
+                             (static_cast<std::uint32_t>(hdr[0x19]) << 8) |
+                             (static_cast<std::uint32_t>(hdr[0x1A]) << 16) |
+                             (static_cast<std::uint32_t>(hdr[0x1B]) << 24);
+    return nro_size >= 0x20 && fsize >= nro_size;
+}
+
+} // namespace
+
+std::string Catalog::get_nro_path(const GameEntry& g) const {
+    auto it = installed_.find(g.id);
+    if (it != installed_.end() && !it->second.nro_path.empty()) {
+        if (is_valid_nro_file(it->second.nro_path)) {
+            return it->second.nro_path;
+        }
+    }
+    std::string fallback = g.install_dir + "/" + g.nro_name;
+    if (is_valid_nro_file(fallback)) {
+        return fallback;
+    }
+    return "";
+}
+
+std::string Catalog::get_required_file_path(const GameEntry& g) const {
+    if (g.required_file.empty()) return "";
+    std::string nro = get_nro_path(g);
+    if (!nro.empty() && !g.install_dir.empty()) {
+        std::string prefix = g.install_dir + "/";
+        if (g.required_file.rfind(prefix, 0) == 0) {
+            fs::path nro_dir = fs::path(nro).parent_path();
+            std::string rel = g.required_file.substr(prefix.size());
+            return (nro_dir / rel).string();
+        }
+    }
+    return g.required_file;
+}
+
+bool Catalog::is_installed(const GameEntry& g) const {
+    return !get_nro_path(g).empty();
+}
+
+bool Catalog::is_rom_ready(const GameEntry& g) const {
+    if (g.rom_format == "gc_disc") {
+        std::error_code ec;
+        std::string dir = g.install_dir;
+        std::string nro = get_nro_path(g);
+        if (!nro.empty()) dir = fs::path(nro).parent_path().string();
+        if (dir.empty() || !fs::exists(dir, ec)) return false;
+        for (auto it = fs::directory_iterator(dir, ec); it != fs::directory_iterator(); it.increment(ec)) {
+            if (ec || !it->is_regular_file(ec)) continue;
+            std::string ext = to_lower_str(it->path().extension().string());
+            if (ext == ".iso" || ext == ".gcm" || ext == ".ciso" || ext == ".rvz") {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::string req = get_required_file_path(g);
+    if (req.empty()) {
+        return true;
+    }
+    std::error_code ec;
+    return fs::exists(req, ec);
+}
+
+std::string Catalog::get_installed_version(const GameEntry& g) const {
+    auto it = installed_.find(g.id);
+    if (it != installed_.end()) {
+        return it->second.version;
+    }
+    return is_installed(g) ? "installed" : "";
+}
+
+void Catalog::mark_installed(const std::string& id, const std::string& version, const std::string& nro_path) {
+    installed_[id] = InstalledInfo{version, nro_path};
+    save_installed_state();
+}
+
+void Catalog::mark_uninstalled(const std::string& id) {
+    installed_.erase(id);
+    save_installed_state();
+}
