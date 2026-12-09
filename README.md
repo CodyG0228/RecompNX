@@ -1,6 +1,6 @@
 # RecompNX
 
-AI ASSISTED PROJECT 
+AI ASSISTED PROJECT + STILL A WORK IN PROGRESS
 
 A native Nintendo Switch homebrew launcher, installer, and ROM manager for Switch-available static recompilations, decompilations, and native ports.
 
