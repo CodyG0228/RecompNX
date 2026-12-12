@@ -18,6 +18,10 @@ bool fetch_text(const std::string& url, std::string& body_out, std::string& erro
 bool download_file(const std::string& url,
                    const std::string& dest_path,
                    const ProgressCallback& progress_cb,
-                   std::string& error_out);
+                   std::string& error_out,
+                   void* reuse_curl_handle = nullptr);
+
+void* create_reusable_handle();
+void destroy_reusable_handle(void* handle);
 
 } // namespace net

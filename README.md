@@ -13,8 +13,8 @@ A native Nintendo Switch homebrew launcher, installer, and ROM manager for Switc
 
 ## Features
 
-- **Switch-Only Port Catalog (71+ titles):** Browse Switch-native **Recomps**, **Decomps**, and **Wrappers** with filter tabs (`All`, `Recomps`, `Decomps`, `Wrappers`, `Installed`) and controller + touchscreen navigation.
-- **One-Click GitHub Install & Update:** Fetches the latest GitHub release (falling back from GitHub API to release HTML if rate-limited), downloads `.nro` or `.zip` packages, verifies `NRO0` binary headers, and extracts smartly (`switch/`-rooted archives unpack cleanly to `sdmc:/`).
+- **Switch-Only Port Catalog (300+ titles):** Browse Switch-native **Recomps**, **Decomps**, and **Wrappers** with box-art poster thumbnails, overclock badges (`NO OC` / `OC`), filter tabs (`All`, `Recomps`, `Decomps`, `Wrappers`, `No OC`, `Installed`), Switch on-screen keyboard search, and controller + touchscreen navigation.
+- **Multi-Asset GitHub Install & Update:** Fetches the latest GitHub release (falling back from GitHub API to release HTML if rate-limited), downloads `.nro` or `.zip` packages **plus** companion release files (such as precompiled `.bin` shader packs like `sfa-shaderdb.bin`, `.json`, `.o2r`, `.toml`), verifies `NRO0` binary headers, and extracts smartly (`switch/`-rooted archives unpack cleanly to `sdmc:/`).
 - **Universal Drop-In ROM & Asset Manager (`sdmc:/switch/RecompNX/roms/`):**
   Drop your ROMs, disc images, or game folders into `sdmc:/switch/RecompNX/roms/` with any filename—RecompNX detects, verifies, converts if needed, and places them where each port expects:
   - **N64 (`.z64`, `.v64`, `.n64`):** Auto-detects byte order, converts `.v64`/`.n64` to big-endian `.z64`, verifies MD5 checksums, and renames/places into the port's target directory.
@@ -47,7 +47,9 @@ A native Nintendo Switch homebrew launcher, installer, and ROM manager for Switc
 |---|---|
 | `D-Pad` / `Touch` | Navigate ports or tap tabs/cards |
 | `A` | Open game details |
-| `L` / `R` | Switch filter tab (`All` / `Recomps` / `Decomps` / `Wrappers` / `Installed`) |
+| `X` | Search ports (title, console, project, repo) |
+| `B` | Clear active search filter |
+| `L` / `R` | Switch filter tab (`All` / `Recomps` / `Decomps` / `Wrappers` / `No OC` / `Installed`) |
 | `Y` | Check latest GitHub release for selected game |
 | `ZR` | Scan `sdmc:/switch/RecompNX/roms/` for all installed games |
 | `-` (Minus) | Sync catalog remotely |
@@ -100,5 +102,5 @@ This outputs `RecompNX.nro` in the repository root.
 ## Credits & Acknowledgments
 
 - Inspired by [RecompLauncher](https://github.com/elripalda/RecompLauncher) by `elripalda`.
-- Switch port directory & community discovery powered by [AllRecomps](https://allrecomps.com/switch-ports/).
+- Switch port directory & community discovery powered by [AllRecomps](https://allrecomps.com/switch-ports/) and [Switch Ports Daily](https://starkillervv.github.io/switch-ports-daily/catalogue.html) by `StarkillerVv`.
 - All credits for individual ports, recompilations, and decompilations belong to their respective developers and contributors.

@@ -142,11 +142,20 @@ bool Catalog::load() {
         g.rom_format = item.value("rom_format", "file");
         g.required_hint = item.value("required_hint", "");
         g.description = item.value("description", "");
+        g.poster_url = item.value("poster_url", "");
+        g.oc_recommended = item.value("oc_recommended", false);
         g.installable = item.value("installable", true);
         if (!g.id.empty() && !g.title.empty()) {
             games_.push_back(std::move(g));
         }
     }
+
+    std::sort(games_.begin(), games_.end(), [](const GameEntry& a, const GameEntry& b) {
+        std::string la = to_lower_str(a.title);
+        std::string lb = to_lower_str(b.title);
+        if (la != lb) return la < lb;
+        return a.id < b.id;
+    });
 
     load_installed_state();
     return true;
@@ -166,6 +175,9 @@ SyncResult Catalog::sync_remote() {
         std::ofstream cf(CONFIG_FILE);
         if (cf.is_open()) cf << def_cfg.dump(2);
     }
+    if (custom_url.empty()) {
+        custom_url = "https://raw.githubusercontent.com/CodyG0228/RecompNX/main/romfs/catalog.json";
+    }
 
     if (!custom_url.empty()) {
         std::string body, err;
@@ -181,6 +193,15 @@ SyncResult Catalog::sync_remote() {
             }
             json base_j;
             int base_ver = read_json_file(ROMFS_CATALOG, base_j) ? base_j.value("catalog_version", 1) : 1;
+            int base_count = (base_j.contains("games") && base_j["games"].is_array())
+                ? static_cast<int>(base_j["games"].size()) : 0;
+            if (j.value("catalog_version", 1) < base_ver &&
+                static_cast<int>(j["games"].size()) < base_count) {
+                sr.ok = true;
+                sr.total = static_cast<int>(games_.size());
+                sr.message = "Catalog already up to date (" + std::to_string(sr.total) + " games)";
+                return sr;
+            }
             if (j.value("catalog_version", 1) < base_ver) {
                 j["catalog_version"] = base_ver;
             }
@@ -261,6 +282,18 @@ SyncResult Catalog::sync_remote() {
             }
         }
 
+        std::string poster_url;
+        size_t img_p = card_body.find("<img");
+        if (img_p != std::string::npos) {
+            size_t img_end = card_body.find('>', img_p);
+            if (img_end != std::string::npos) {
+                poster_url = extract_attr(card_body.substr(img_p, img_end - img_p), "src");
+                if (!poster_url.empty() && poster_url[0] == '/') {
+                    poster_url = "https://allrecomps.com" + poster_url;
+                }
+            }
+        }
+
         std::string slug = sanitize_slug(repo.substr(repo.find('/') + 1));
         if (slug.empty()) slug = "port";
         std::string final_id = slug;
@@ -291,6 +324,8 @@ SyncResult Catalog::sync_remote() {
             {"rom_format", "file"},
             {"required_hint", "Check " + repo + " README for required game files in sdmc:/switch/" + final_id + "/"},
             {"description", "Discovered via AllRecomps live sync."},
+            {"poster_url", poster_url},
+            {"oc_recommended", false},
             {"installable", true}
         });
         added++;
@@ -357,9 +392,7 @@ void Catalog::save_installed_state() const {
     }
 }
 
-namespace {
-
-bool is_valid_nro_file(const std::string& path) {
+bool Catalog::is_valid_nro(const std::string& path) {
     std::error_code ec;
     if (!fs::exists(path, ec)) return false;
     std::uint64_t fsize = fs::file_size(path, ec);
@@ -382,18 +415,22 @@ bool is_valid_nro_file(const std::string& path) {
     return nro_size >= 0x20 && fsize >= nro_size;
 }
 
-} // namespace
-
 std::string Catalog::get_nro_path(const GameEntry& g) const {
     auto it = installed_.find(g.id);
     if (it != installed_.end() && !it->second.nro_path.empty()) {
-        if (is_valid_nro_file(it->second.nro_path)) {
+        if (is_valid_nro(it->second.nro_path)) {
             return it->second.nro_path;
         }
     }
     std::string fallback = g.install_dir + "/" + g.nro_name;
-    if (is_valid_nro_file(fallback)) {
+    if (is_valid_nro(fallback)) {
         return fallback;
+    }
+    if (!g.nro_name.empty() && g.nro_name != "launcher.nro") {
+        std::string root_fallback = std::string("sdmc:/switch/") + g.nro_name;
+        if (is_valid_nro(root_fallback)) {
+            return root_fallback;
+        }
     }
     return "";
 }

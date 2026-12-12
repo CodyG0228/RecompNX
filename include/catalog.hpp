@@ -5,13 +5,27 @@
 #include <unordered_map>
 #include <cstdint>
 
+struct ReleaseAsset {
+    std::string name;
+    std::string download_url;
+    std::uint64_t size_bytes = 0;
+};
+
 struct ReleaseInfo {
     bool fetched = false;
     std::string tag;
-    std::string asset_name;
-    std::string download_url;
-    std::uint64_t size_bytes = 0;
+    std::vector<ReleaseAsset> assets;
     std::string error;
+
+    std::string primary_name() const {
+        return assets.empty() ? "" : assets[0].name;
+    }
+
+    std::uint64_t total_size() const {
+        std::uint64_t sum = 0;
+        for (const auto& a : assets) sum += a.size_bytes;
+        return sum;
+    }
 };
 
 struct InstalledInfo {
@@ -35,6 +49,8 @@ struct GameEntry {
     std::string rom_format; // "n64" or "file"
     std::string required_hint;
     std::string description;
+    std::string poster_url;
+    bool oc_recommended = false;
     bool installable = true;
 
     ReleaseInfo remote;
@@ -65,6 +81,8 @@ public:
 
     void mark_installed(const std::string& id, const std::string& version, const std::string& nro_path);
     void mark_uninstalled(const std::string& id);
+
+    static bool is_valid_nro(const std::string& path);
 
 private:
     std::vector<GameEntry> games_;

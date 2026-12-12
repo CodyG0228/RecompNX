@@ -1,5 +1,6 @@
 #include "net.hpp"
 #include "json.hpp"
+#include "logger.hpp"
 
 #include <curl/curl.h>
 #include <algorithm>
@@ -43,14 +44,144 @@ int xfer_progress_cb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_o
     return 0;
 }
 
+std::string to_lower_copy(const std::string& s) {
+    std::string out(s.size(), '\0');
+    std::transform(s.begin(), s.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return out;
+}
+
 bool contains_ci(const std::string& haystack, const std::string& needle) {
     if (needle.empty()) return true;
-    auto to_lower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
-    std::string h(haystack.size(), '\0');
-    std::string n(needle.size(), '\0');
-    std::transform(haystack.begin(), haystack.end(), h.begin(), to_lower);
-    std::transform(needle.begin(), needle.end(), n.begin(), to_lower);
-    return h.find(n) != std::string::npos;
+    return to_lower_copy(haystack).find(to_lower_copy(needle)) != std::string::npos;
+}
+
+bool ends_with_ci(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return to_lower_copy(s.substr(s.size() - suffix.size())) == to_lower_copy(suffix);
+}
+
+bool is_excluded_asset(const std::string& name) {
+    static const char* BAD_SUBSTRS[] = {
+        "windows", "win64", "win32", "linux", "macos", "mac-arm64", "mac-intel", "osx",
+        "anbernic", "vita", "ps5", "ps4", "3ds", "wiiu", "pgo-profile",
+        "extractor", "builder", "-symbols.elf", "nx2.nro", "nx2.zip", "switch2.zip",
+        "checksums", "sha256", "packaging_commit", "install.md", "third-party", "license"
+    };
+    std::string low = to_lower_copy(name);
+    for (const char* bad : BAD_SUBSTRS) {
+        if (low.find(bad) != std::string::npos) return true;
+    }
+    if (low.find("android") != std::string::npos &&
+        low.find("-nx") == std::string::npos &&
+        low.find("_nx") == std::string::npos &&
+        low.find("switch") == std::string::npos) {
+        return true;
+    }
+    static const char* BAD_EXTS[] = {".apk", ".exe", ".dmg", ".appimage", ".nsp", ".flatpak", ".tar.gz", ".tar.xz"};
+    for (const char* ext : BAD_EXTS) {
+        if (ends_with_ci(low, ext)) return true;
+    }
+    return false;
+}
+
+bool is_companion_ext(const std::string& name) {
+    static const char* EXTS[] = {
+        ".bin", ".o2r", ".otr", ".json", ".toml", ".txt", ".ini", ".cfg", ".sealed", ".dat"
+    };
+    for (const char* ext : EXTS) {
+        if (ends_with_ci(name, ext)) return true;
+    }
+    return false;
+}
+
+bool is_regional_alt_nro(const std::string& name) {
+    std::string low = to_lower_copy(name);
+    static const char* ALTS[] = {"-rus.nro", "-cht.nro", "-jpn.nro", "-kor.nro", "-pal-", "-ru.bin", "remix-nx-eur"};
+    for (const char* a : ALTS) {
+        if (low.find(a) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::vector<ReleaseAsset> select_switch_assets(const std::vector<ReleaseAsset>& raw,
+                                               const std::string& asset_match) {
+    std::vector<ReleaseAsset> zips;
+    std::vector<ReleaseAsset> nros;
+    std::vector<ReleaseAsset> companions;
+
+    for (const auto& a : raw) {
+        if (a.download_url.empty() || is_excluded_asset(a.name)) continue;
+        if (ends_with_ci(a.name, ".zip")) {
+            zips.push_back(a);
+        } else if (ends_with_ci(a.name, ".nro")) {
+            nros.push_back(a);
+        } else if (is_companion_ext(a.name)) {
+            if (!is_regional_alt_nro(a.name)) {
+                companions.push_back(a);
+            }
+        }
+    }
+
+    std::vector<ReleaseAsset> chosen;
+
+    // Pick primary ZIP if available
+    if (!zips.empty()) {
+        const ReleaseAsset* best_zip = nullptr;
+        for (const auto& z : zips) {
+            if (!asset_match.empty() && contains_ci(z.name, asset_match) && !contains_ci(z.name, "-eur")) {
+                best_zip = &z;
+                break;
+            }
+        }
+        if (!best_zip) {
+            for (const auto& z : zips) {
+                if (contains_ci(z.name, "switch") && !contains_ci(z.name, "-eur")) {
+                    best_zip = &z;
+                    break;
+                }
+            }
+        }
+        if (!best_zip && !asset_match.empty()) {
+            for (const auto& z : zips) {
+                if (contains_ci(z.name, asset_match)) {
+                    best_zip = &z;
+                    break;
+                }
+            }
+        }
+        if (!best_zip) best_zip = &zips[0];
+        chosen.push_back(*best_zip);
+    }
+
+    // Pick primary NRO (needed when there is no ZIP, or when the ZIP is only a starter/update pack)
+    if (!nros.empty()) {
+        const ReleaseAsset* best_nro = nullptr;
+        for (const auto& n : nros) {
+            if (!asset_match.empty() && contains_ci(n.name, asset_match) && !is_regional_alt_nro(n.name)) {
+                best_nro = &n;
+                break;
+            }
+        }
+        if (!best_nro) {
+            for (const auto& n : nros) {
+                if (!is_regional_alt_nro(n.name)) {
+                    best_nro = &n;
+                    break;
+                }
+            }
+        }
+        if (!best_nro) best_nro = &nros[0];
+        chosen.push_back(*best_nro);
+    }
+
+    // Include all companion assets (.bin shaders, .json, .o2r, .toml, etc.)
+    for (const auto& c : companions) {
+        chosen.push_back(c);
+    }
+
+    return chosen;
 }
 
 bool http_get_string(const std::string& url, bool github_api, std::string& body_out, long& code_out, std::string& err_out) {
@@ -64,14 +195,17 @@ bool http_get_string(const std::string& url, bool github_api, std::string& body_
     if (github_api) {
         headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
     }
-    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.0");
+    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.1");
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 25L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body_out);
 
@@ -82,6 +216,7 @@ bool http_get_string(const std::string& url, bool github_api, std::string& body_
 
     if (res != CURLE_OK) {
         err_out = std::string("Network error: ") + curl_easy_strerror(res);
+        logger::log("HTTP GET failed (" + url + "): " + err_out);
         return false;
     }
     return true;
@@ -116,6 +251,7 @@ ReleaseInfo fetch_via_github_html(const std::string& repo, const std::string& as
         return out;
     }
 
+    std::vector<ReleaseAsset> raw;
     std::string dl_prefix = "/" + repo + "/releases/download/";
     size_t search_pos = 0;
     while ((search_pos = exp_body.find(dl_prefix, search_pos)) != std::string::npos) {
@@ -124,16 +260,15 @@ ReleaseInfo fetch_via_github_html(const std::string& repo, const std::string& as
         std::string rel_href = exp_body.substr(search_pos, href_end - search_pos);
         size_t slash = rel_href.rfind('/');
         std::string fname = (slash != std::string::npos) ? rel_href.substr(slash + 1) : rel_href;
-        if (contains_ci(fname, asset_match)) {
-            out.asset_name = fname;
-            out.download_url = "https://github.com" + rel_href;
-            out.fetched = true;
-            return out;
-        }
+        raw.push_back(ReleaseAsset{fname, "https://github.com" + rel_href, 0});
         search_pos = href_end;
     }
 
-    out.error = "No matching Switch asset found (" + asset_match + ")";
+    out.assets = select_switch_assets(raw, asset_match);
+    out.fetched = !out.assets.empty();
+    if (!out.fetched) {
+        out.error = "No Switch assets found";
+    }
     return out;
 }
 
@@ -174,20 +309,20 @@ ReleaseInfo fetch_github_release(const std::string& repo,
             return out;
         }
         out.tag = j.value("tag_name", "");
+        std::vector<ReleaseAsset> raw;
         if (j.contains("assets") && j["assets"].is_array()) {
             for (const auto& a : j["assets"]) {
-                std::string name = a.value("name", "");
-                if (contains_ci(name, asset_match)) {
-                    out.asset_name = name;
-                    out.download_url = a.value("browser_download_url", "");
-                    out.size_bytes = a.value("size", std::uint64_t{0});
-                    out.fetched = !out.download_url.empty();
-                    break;
-                }
+                ReleaseAsset ra;
+                ra.name = a.value("name", "");
+                ra.download_url = a.value("browser_download_url", "");
+                ra.size_bytes = a.value("size", std::uint64_t{0});
+                raw.push_back(std::move(ra));
             }
         }
+        out.assets = select_switch_assets(raw, asset_match);
+        out.fetched = !out.assets.empty();
         if (!out.fetched) {
-            out.error = "No matching Switch asset found (" + asset_match + ")";
+            out.error = "No Switch assets found";
         }
     } catch (...) {
         out.error = "Failed to parse GitHub API JSON";
@@ -208,34 +343,54 @@ bool fetch_text(const std::string& url, std::string& body_out, std::string& erro
     return true;
 }
 
+void* create_reusable_handle() {
+    return curl_easy_init();
+}
+
+void destroy_reusable_handle(void* handle) {
+    if (handle) {
+        curl_easy_cleanup(static_cast<CURL*>(handle));
+    }
+}
+
 bool download_file(const std::string& url,
                    const std::string& dest_path,
                    const ProgressCallback& progress_cb,
-                   std::string& error_out) {
+                   std::string& error_out,
+                   void* reuse_curl_handle) {
     std::error_code ec;
     fs::create_directories(fs::path(dest_path).parent_path(), ec);
 
-    FILE* fp = std::fopen(dest_path.c_str(), "wb");
+    std::string tmp_dest = dest_path + ".part";
+    FILE* fp = std::fopen(tmp_dest.c_str(), "wb");
     if (!fp) {
         error_out = "Cannot open file for writing: " + dest_path;
         return false;
     }
 
-    CURL* curl = curl_easy_init();
+    CURL* curl = reuse_curl_handle ? static_cast<CURL*>(reuse_curl_handle) : curl_easy_init();
     if (!curl) {
         std::fclose(fp);
+        fs::remove(tmp_dest, ec);
         error_out = "curl_easy_init failed";
         return false;
+    }
+    if (reuse_curl_handle) {
+        curl_easy_reset(curl);
     }
 
     DownloadProgressCtx ctx{&progress_cb};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.1");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -245,17 +400,28 @@ bool download_file(const std::string& url,
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-    curl_easy_cleanup(curl);
+    if (!reuse_curl_handle) {
+        curl_easy_cleanup(curl);
+    }
     std::fclose(fp);
 
     if (res != CURLE_OK) {
-        fs::remove(dest_path, ec);
+        fs::remove(tmp_dest, ec);
         error_out = std::string("Download failed: ") + curl_easy_strerror(res);
+        logger::log("Download failed (" + url + "): " + error_out);
         return false;
     }
     if (http_code < 200 || http_code >= 300) {
-        fs::remove(dest_path, ec);
+        fs::remove(tmp_dest, ec);
         error_out = "Download HTTP " + std::to_string(http_code);
+        return false;
+    }
+
+    fs::remove(dest_path, ec);
+    fs::rename(tmp_dest, dest_path, ec);
+    if (ec) {
+        fs::remove(tmp_dest, ec);
+        error_out = "Failed finalizing download: " + dest_path;
         return false;
     }
     return true;

@@ -3,6 +3,7 @@
 #include "logger.hpp"
 
 #include <curl/curl.h>
+#include <SDL_image.h>
 #include <switch.h>
 #include <cstdio>
 #include <string>
@@ -35,6 +36,9 @@ int main(int argc, char* argv[]) {
     std::string launch_path;
     {
         AppUI app;
+        if (argc > 0 && argv && argv[0]) {
+            app.set_self_nro_path(argv[0]);
+        }
         if (app.init()) {
             logger::log("AppUI initialized");
             app.run();
@@ -51,6 +55,7 @@ int main(int argc, char* argv[]) {
 
     logger::log("Shutting down cleanly");
     curl_global_cleanup();
+    IMG_Quit();
     TTF_Quit();
     SDL_Quit();
     plExit();
