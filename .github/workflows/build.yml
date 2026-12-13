@@ -23,8 +23,18 @@ jobs:
 
       - name: Install Switch portlibs
         run: |
-          dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --noconfirm switch-sdl2 switch-sdl2_image switch-sdl2_ttf switch-curl switch-mbedtls switch-zlib
+          if ! dkp-pacman -Qi switch-sdl2 switch-sdl2_image switch-sdl2_ttf switch-curl switch-mbedtls switch-zlib >/dev/null 2>&1; then
+            ok=0
+            for i in 1 2 3 4; do
+              if dkp-pacman -Syu --noconfirm && dkp-pacman -S --noconfirm switch-sdl2 switch-sdl2_image switch-sdl2_ttf switch-curl switch-mbedtls switch-zlib; then
+                ok=1
+                break
+              fi
+              echo "dkp-pacman attempt $i failed, retrying in 5s..."
+              sleep 5
+            done
+            [ "$ok" -eq 1 ]
+          fi
 
       - name: Build RecompNX.nro
         run: |

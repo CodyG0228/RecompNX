@@ -64,9 +64,10 @@ bool ends_with_ci(const std::string& s, const std::string& suffix) {
 
 bool is_excluded_asset(const std::string& name) {
     static const char* BAD_SUBSTRS[] = {
-        "windows", "win64", "win32", "linux", "macos", "mac-arm64", "mac-intel", "osx",
+        "windows", "win64", "win32", "linux", "macos", "mac-arm64", "mac-intel", "osx", "_mac.", "-mac.", "mac.zip",
         "anbernic", "vita", "ps5", "ps4", "3ds", "wiiu", "pgo-profile",
         "extractor", "builder", "-symbols.elf", "nx2.nro", "nx2.zip", "switch2.zip",
+        "-source", "_source", "source.", "screenshots",
         "checksums", "sha256", "packaging_commit", "install.md", "third-party", "license"
     };
     std::string low = to_lower_copy(name);
@@ -195,7 +196,7 @@ bool http_get_string(const std::string& url, bool github_api, std::string& body_
     if (github_api) {
         headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
     }
-    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.1");
+    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.2");
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -222,28 +223,33 @@ bool http_get_string(const std::string& url, bool github_api, std::string& body_
     return true;
 }
 
-ReleaseInfo fetch_via_github_html(const std::string& repo, const std::string& asset_match) {
+ReleaseInfo fetch_via_github_html(const std::string& repo, const std::string& asset_match, const std::string& release_tag) {
     ReleaseInfo out;
     std::string body, err;
     long code = 0;
-    if (!http_get_string("https://github.com/" + repo + "/releases", false, body, code, err) || code != 200) {
-        out.error = err.empty() ? ("GitHub HTTP " + std::to_string(code)) : err;
-        return out;
-    }
 
-    std::string marker = "/" + repo + "/releases/tag/";
-    size_t pos = body.find(marker);
-    if (pos == std::string::npos) {
-        out.error = "No releases found";
-        return out;
+    if (release_tag.rfind("tags/", 0) == 0 && release_tag.size() > 5) {
+        out.tag = release_tag.substr(5);
+    } else {
+        if (!http_get_string("https://github.com/" + repo + "/releases", false, body, code, err) || code != 200) {
+            out.error = err.empty() ? ("GitHub HTTP " + std::to_string(code)) : err;
+            return out;
+        }
+
+        std::string marker = "/" + repo + "/releases/tag/";
+        size_t pos = body.find(marker);
+        if (pos == std::string::npos) {
+            out.error = "No releases found";
+            return out;
+        }
+        pos += marker.size();
+        size_t end = body.find('"', pos);
+        if (end == std::string::npos) {
+            out.error = "Failed parsing release tag";
+            return out;
+        }
+        out.tag = body.substr(pos, end - pos);
     }
-    pos += marker.size();
-    size_t end = body.find('"', pos);
-    if (end == std::string::npos) {
-        out.error = "Failed parsing release tag";
-        return out;
-    }
-    out.tag = body.substr(pos, end - pos);
 
     std::string exp_body;
     if (!http_get_string("https://github.com/" + repo + "/releases/expanded_assets/" + out.tag, false, exp_body, code, err) || code != 200) {
@@ -280,6 +286,16 @@ ReleaseInfo fetch_github_release(const std::string& repo,
                                  const std::string& release_tag,
                                  const std::string& asset_match) {
     ReleaseInfo out;
+    if (release_tag.rfind("direct:", 0) == 0 && release_tag.size() > 7) {
+        std::string direct_url = release_tag.substr(7);
+        size_t slash = direct_url.rfind('/');
+        std::string fname = (slash != std::string::npos) ? direct_url.substr(slash + 1) : "boot.nro";
+        out.fetched = true;
+        out.tag = "repo";
+        out.assets.push_back(ReleaseAsset{fname, direct_url, 0});
+        return out;
+    }
+
     std::string url;
     if (release_tag == "latest_any" || release_tag.empty()) {
         url = "https://api.github.com/repos/" + repo + "/releases?per_page=1";
@@ -293,8 +309,8 @@ ReleaseInfo fetch_github_release(const std::string& repo,
         out.error = err;
         return out;
     }
-    if (http_code == 403 && (release_tag == "latest_any" || release_tag.empty())) {
-        return fetch_via_github_html(repo, asset_match);
+    if (http_code == 403 || http_code == 429) {
+        return fetch_via_github_html(repo, asset_match, release_tag);
     }
     if (http_code != 200) {
         out.error = "GitHub API HTTP " + std::to_string(http_code);
@@ -381,7 +397,7 @@ bool download_file(const std::string& url,
 
     DownloadProgressCtx ctx{&progress_cb};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.2");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);

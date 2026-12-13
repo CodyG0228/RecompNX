@@ -13,7 +13,7 @@ A native Nintendo Switch homebrew launcher, installer, and ROM manager for Switc
 
 ## Features
 
-- **Switch-Only Port Catalog (300+ titles):** Browse Switch-native **Recomps**, **Decomps**, and **Wrappers** with box-art poster thumbnails, overclock badges (`NO OC` / `OC`), filter tabs (`All`, `Recomps`, `Decomps`, `Wrappers`, `No OC`, `Installed`), Switch on-screen keyboard search, and controller + touchscreen navigation.
+- **Switch-Only Port Catalog (575+ titles, A–Z):** Browse Switch-native **Recomps**, **Decomps**, and **Wrappers** sorted alphabetically with box-art poster thumbnails, overclock badges (`NO OC` / `OC`), filter tabs (`All`, `Recomps`, `Decomps`, `Wrappers`, `No OC`, `Installed`), Switch on-screen keyboard search, and controller + touchscreen navigation.
 - **Multi-Asset GitHub Install & Update:** Fetches the latest GitHub release (falling back from GitHub API to release HTML if rate-limited), downloads `.nro` or `.zip` packages **plus** companion release files (such as precompiled `.bin` shader packs like `sfa-shaderdb.bin`, `.json`, `.o2r`, `.toml`), verifies `NRO0` binary headers, and extracts smartly (`switch/`-rooted archives unpack cleanly to `sdmc:/`).
 - **Universal Drop-In ROM & Asset Manager (`sdmc:/switch/RecompNX/roms/`):**
   Drop your ROMs, disc images, or game folders into `sdmc:/switch/RecompNX/roms/` with any filename—RecompNX detects, verifies, converts if needed, and places them where each port expects:

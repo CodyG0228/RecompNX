@@ -19,7 +19,7 @@ namespace {
 
 constexpr int SCREEN_W = 1280;
 constexpr int SCREEN_H = 720;
-constexpr const char* RECOMPNX_VERSION = "v1.1.0";
+constexpr const char* RECOMPNX_VERSION = "v1.2.0";
 constexpr const char* RECOMPNX_REPO = "CodyG0228/RecompNX";
 constexpr const char* POSTER_DIR = "sdmc:/switch/RecompNX/posters";
 
@@ -702,7 +702,7 @@ void AppUI::handle_button(int btn) {
             in_detail_ = true;
             detail_btn_ = 0;
             int gidx = filtered_indices_[selected_];
-            if (!catalog_.games()[gidx].remote.fetched) {
+            if (!catalog_.games()[gidx].remote.fetched && catalog_.games()[gidx].installable) {
                 start_fetch_release(gidx);
             } else {
                 check_missing_release_assets(gidx);
@@ -894,6 +894,10 @@ void AppUI::open_search_keyboard() {
 }
 
 void AppUI::start_fetch_release(int game_idx) {
+    if (!catalog_.games()[game_idx].installable) {
+        catalog_.games()[game_idx].remote.error = "PC setup / web installer / external download";
+        return;
+    }
     if (worker_.joinable()) worker_.join();
     cancel_task_ = false;
     task_busy_ = true;
@@ -1470,7 +1474,7 @@ void AppUI::draw() {
     draw_rect_filled(0, 0, SCREEN_W, 76, COL_TOPBAR);
     draw_rect_filled(0, 75, SCREEN_W, 2, COL_TEAL_DIM);
     draw_text("RecompNX", 30, 18, font_title_, COL_TEAL);
-    draw_text("v1.1", 176, 30, font_sm_, COL_MUTED);
+    draw_text("v1.2", 176, 30, font_sm_, COL_MUTED);
 
     const char* tab_names[] = {"All", "Recomps", "Decomps", "Wrappers", "No OC", "Installed"};
     for (int t = 0; t < 6; ++t) {
