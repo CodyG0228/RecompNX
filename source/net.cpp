@@ -196,7 +196,7 @@ bool http_get_string(const std::string& url, bool github_api, std::string& body_
     if (github_api) {
         headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
     }
-    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.2");
+    headers = curl_slist_append(headers, "User-Agent: RecompNX/1.2.1");
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -397,7 +397,7 @@ bool download_file(const std::string& url,
 
     DownloadProgressCtx ctx{&progress_cb};
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.2");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RecompNX/1.2.1 (https://github.com/CodyG0228/RecompNX)");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);

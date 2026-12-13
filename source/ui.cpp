@@ -19,7 +19,7 @@ namespace {
 
 constexpr int SCREEN_W = 1280;
 constexpr int SCREEN_H = 720;
-constexpr const char* RECOMPNX_VERSION = "v1.2.0";
+constexpr const char* RECOMPNX_VERSION = "v1.2.1";
 constexpr const char* RECOMPNX_REPO = "CodyG0228/RecompNX";
 constexpr const char* POSTER_DIR = "sdmc:/switch/RecompNX/posters";
 
@@ -57,6 +57,7 @@ constexpr int BTN_LEFT   = 12;
 constexpr int BTN_UP     = 13;
 constexpr int BTN_RIGHT  = 14;
 constexpr int BTN_DOWN   = 15;
+constexpr int BTN_RSTICK = 16;
 
 std::string format_bytes(std::uint64_t bytes) {
     char buf[64];
@@ -243,10 +244,65 @@ bool AppUI::init() {
     }
 
     catalog_.load();
+    offline_pref_ = catalog_.load_offline_pref();
+    refresh_offline_state();
+    if (offline_.load() && catalog_.installed_count() > 0) {
+        tab_ = FilterTab::Installed;
+    }
     update_filtered();
-    start_self_update_check();
+    if (!offline_.load()) {
+        start_self_update_check();
+    }
     start_poster_loader();
     return true;
+}
+
+bool AppUI::detect_switch_online() const {
+    NifmInternetConnectionType type{};
+    u32 strength = 0;
+    NifmInternetConnectionStatus st{};
+    Result rc = nifmGetInternetConnectionStatus(&type, &strength, &st);
+    return R_SUCCEEDED(rc) && (st == NifmInternetConnectionStatus_Connected);
+}
+
+void AppUI::refresh_offline_state() {
+    if (offline_pref_ == "offline") {
+        offline_ = true;
+    } else if (offline_pref_ == "online") {
+        offline_ = false;
+    } else {
+        offline_ = !detect_switch_online();
+    }
+}
+
+void AppUI::toggle_offline_mode() {
+    offline_pref_ = offline_.load() ? "online" : "offline";
+    catalog_.save_offline_pref(offline_pref_);
+    refresh_offline_state();
+
+    if (!offline_.load()) {
+        toast_msg_ = detect_switch_online()
+            ? "Online Mode enabled (downloading covers & updates)"
+            : "Online Mode forced (note: Switch reports no Wi-Fi)";
+        toast_until_ = SDL_GetTicks() + 3500;
+        start_poster_loader();
+        start_self_update_check();
+    } else {
+        toast_msg_ = "Offline Mode enabled (local launcher & ROM manager)";
+        toast_until_ = SDL_GetTicks() + 3500;
+        stop_posters_ = true;
+        start_poster_loader();
+    }
+}
+
+void AppUI::start_scan_sd_ports() {
+    int found = catalog_.scan_sd_ports();
+    update_filtered();
+    int total_inst = catalog_.installed_count();
+    toast_msg_ = found > 0
+        ? ("Found " + std::to_string(found) + " new port(s) on SD (" + std::to_string(total_inst) + " installed)")
+        : ("SD scan complete: " + std::to_string(total_inst) + " installed port(s) found");
+    toast_until_ = SDL_GetTicks() + 3800;
 }
 
 void AppUI::start_self_update_check() {
@@ -417,7 +473,7 @@ void AppUI::start_poster_loader() {
             to_download.emplace_back(id, url);
         }
 
-        if (to_download.empty()) return;
+        if (to_download.empty() || offline_.load()) return;
 
         // Wait briefly on startup so user-triggered fetches take priority cleanly
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -537,7 +593,7 @@ void AppUI::update_filtered() {
             case FilterTab::Recomps: match = (g.kind == "recomp"); break;
             case FilterTab::Decomps: match = (g.kind == "decomp"); break;
             case FilterTab::Wrappers: match = (g.kind == "wrapper"); break;
-            case FilterTab::NoOC: match = !g.oc_recommended; break;
+            case FilterTab::NoOC: match = (g.oc_status == "no_oc"); break;
             case FilterTab::Installed: match = catalog_.is_installed(g); break;
         }
         if (match && game_matches_search(g, search_query_)) {
@@ -576,6 +632,7 @@ void AppUI::run() {
         if (kDown & HidNpadButton_ZR) handle_button(BTN_ZR);
         if (kDown & HidNpadButton_Plus) handle_button(BTN_PLUS);
         if (kDown & HidNpadButton_Minus) handle_button(BTN_MINUS);
+        if (kDown & HidNpadButton_StickR) handle_button(BTN_RSTICK);
         if (kDown & HidNpadButton_AnyLeft) handle_button(BTN_LEFT);
         if (kDown & HidNpadButton_AnyRight) handle_button(BTN_RIGHT);
         if (kDown & HidNpadButton_AnyUp) handle_button(BTN_UP);
@@ -610,6 +667,9 @@ void AppUI::run() {
         }
 
         pump_decoded_posters();
+        if (need_refilter_.exchange(false)) {
+            update_filtered();
+        }
         draw();
     }
 }
@@ -702,13 +762,21 @@ void AppUI::handle_button(int btn) {
             in_detail_ = true;
             detail_btn_ = 0;
             int gidx = filtered_indices_[selected_];
-            if (!catalog_.games()[gidx].remote.fetched && catalog_.games()[gidx].installable) {
+            if (!catalog_.games()[gidx].remote.fetched && catalog_.games()[gidx].installable && !offline_.load()) {
                 start_fetch_release(gidx);
             } else {
+                if (offline_.load() && !catalog_.games()[gidx].remote.fetched) {
+                    catalog_.games()[gidx].remote.error = "Offline Mode (GitHub checks disabled)";
+                }
                 check_missing_release_assets(gidx);
             }
         } else if (btn == BTN_Y && count > 0) {
-            start_fetch_release(filtered_indices_[selected_]);
+            if (offline_.load()) {
+                toast_msg_ = "Offline Mode active — press R-Stick (or tap OFFLINE) to go online";
+                toast_until_ = SDL_GetTicks() + 3000;
+            } else {
+                start_fetch_release(filtered_indices_[selected_]);
+            }
         } else if (btn == BTN_X) {
             open_search_keyboard();
         } else if (btn == BTN_B && !search_query_.empty()) {
@@ -719,6 +787,8 @@ void AppUI::handle_button(int btn) {
             start_sync_catalog();
         } else if (btn == BTN_ZR) {
             start_scan_all_roms();
+        } else if (btn == BTN_RSTICK) {
+            toggle_offline_mode();
         }
 
         int row = selected_ / 3;
@@ -741,11 +811,15 @@ void AppUI::handle_button(int btn) {
             if (detail_btn_ == 0) {
                 if (inst) {
                     launch_game(gidx);
+                } else if (offline_.load()) {
+                    start_scan_sd_ports();
                 } else {
                     start_install_game(gidx);
                 }
             } else if (detail_btn_ == 1) {
-                if (inst) {
+                if (offline_.load()) {
+                    start_verify_rom(gidx);
+                } else if (inst) {
                     start_install_game(gidx);
                 } else {
                     start_fetch_release(gidx);
@@ -753,6 +827,11 @@ void AppUI::handle_button(int btn) {
             } else if (detail_btn_ == 2) {
                 if (inst) {
                     uninstall_game(gidx);
+                } else if (offline_.load()) {
+                    toggle_offline_mode();
+                    if (!offline_.load() && catalog_.games()[gidx].installable) {
+                        start_fetch_release(gidx);
+                    }
                 } else {
                     start_fetch_release(gidx);
                 }
@@ -760,9 +839,16 @@ void AppUI::handle_button(int btn) {
                 in_detail_ = false;
             }
         } else if (btn == BTN_Y) {
-            start_fetch_release(gidx);
+            if (offline_.load()) {
+                toast_msg_ = "Offline Mode active — press R-Stick (or Go Online) first";
+                toast_until_ = SDL_GetTicks() + 3000;
+            } else {
+                start_fetch_release(gidx);
+            }
         } else if (btn == BTN_X) {
             start_verify_rom(gidx);
+        } else if (btn == BTN_RSTICK) {
+            toggle_offline_mode();
         }
     }
 }
@@ -827,6 +913,10 @@ void AppUI::handle_touch(float nx, float ny) {
                 }
             }
         }
+        if (x >= 1090 && x <= 1244 && y >= 76 && y <= 104) {
+            toggle_offline_mode();
+            return;
+        }
         for (int slot = 0; slot < 6; ++slot) {
             int idx = scroll_row_ * 3 + slot;
             if (idx >= static_cast<int>(filtered_indices_.size())) break;
@@ -839,9 +929,12 @@ void AppUI::handle_touch(float nx, float ny) {
                 in_detail_ = true;
                 detail_btn_ = 0;
                 int gidx = filtered_indices_[selected_];
-                if (!catalog_.games()[gidx].remote.fetched) {
+                if (!catalog_.games()[gidx].remote.fetched && catalog_.games()[gidx].installable && !offline_.load()) {
                     start_fetch_release(gidx);
                 } else {
+                    if (offline_.load() && !catalog_.games()[gidx].remote.fetched) {
+                        catalog_.games()[gidx].remote.error = "Offline Mode (GitHub checks disabled)";
+                    }
                     check_missing_release_assets(gidx);
                 }
                 return;
@@ -894,6 +987,10 @@ void AppUI::open_search_keyboard() {
 }
 
 void AppUI::start_fetch_release(int game_idx) {
+    if (offline_.load()) {
+        catalog_.games()[game_idx].remote.error = "Offline Mode (GitHub checks disabled)";
+        return;
+    }
     if (!catalog_.games()[game_idx].installable) {
         catalog_.games()[game_idx].remote.error = "PC setup / web installer / external download";
         return;
@@ -1080,6 +1177,11 @@ void AppUI::start_download_missing_assets() {
 }
 
 void AppUI::start_install_game(int game_idx) {
+    if (offline_.load()) {
+        toast_msg_ = "Offline Mode: Copy .nro to sdmc:/switch/ and press ZR to scan";
+        toast_until_ = SDL_GetTicks() + 3500;
+        return;
+    }
     if (!catalog_.games()[game_idx].installable) {
         toast_msg_ = "Requires PC setup or manual build (see GitHub README)";
         toast_until_ = SDL_GetTicks() + 3500;
@@ -1314,6 +1416,10 @@ void AppUI::start_scan_all_roms() {
     }
 
     worker_ = std::thread([this]() {
+        int found_sd = catalog_.scan_sd_ports();
+        if (found_sd > 0) {
+            need_refilter_ = true;
+        }
         const auto& games = catalog_.games();
         int installed_count = 0;
         int ready_count = 0;
@@ -1341,9 +1447,12 @@ void AppUI::start_scan_all_roms() {
         std::lock_guard<std::mutex> lk(task_mtx_);
         task_.active = false;
         if (installed_count == 0) {
-            toast_msg_ = "No installed ports yet. Install a port first, then scan ROMs.";
+            toast_msg_ = "No installed ports found under sdmc:/switch/ yet.";
         } else {
-            toast_msg_ = "Scanned " + std::to_string(installed_count) + " installed port(s): " +
+            std::string prefix = found_sd > 0
+                ? ("Found " + std::to_string(found_sd) + " new port(s) | ")
+                : "";
+            toast_msg_ = prefix + "Scanned " + std::to_string(installed_count) + " installed port(s): " +
                          std::to_string(ready_count) + " ready!";
         }
         toast_until_ = SDL_GetTicks() + 4500;
@@ -1351,6 +1460,11 @@ void AppUI::start_scan_all_roms() {
 }
 
 void AppUI::start_sync_catalog() {
+    if (offline_.load()) {
+        toast_msg_ = "Offline Mode active — press R-Stick (or tap OFFLINE) to sync online";
+        toast_until_ = SDL_GetTicks() + 3500;
+        return;
+    }
     if (worker_.joinable()) worker_.join();
     cancel_task_ = false;
     task_busy_ = true;
@@ -1474,7 +1588,7 @@ void AppUI::draw() {
     draw_rect_filled(0, 0, SCREEN_W, 76, COL_TOPBAR);
     draw_rect_filled(0, 75, SCREEN_W, 2, COL_TEAL_DIM);
     draw_text("RecompNX", 30, 18, font_title_, COL_TEAL);
-    draw_text("v1.2", 176, 30, font_sm_, COL_MUTED);
+    draw_text("v1.2.1", 176, 30, font_sm_, COL_MUTED);
 
     const char* tab_names[] = {"All", "Recomps", "Decomps", "Wrappers", "No OC", "Installed"};
     for (int t = 0; t < 6; ++t) {
@@ -1487,7 +1601,14 @@ void AppUI::draw() {
 
     if (!search_query_.empty()) {
         draw_text("Search: \"" + search_query_ + "\"   (X: Edit   B: Clear)", 44, 80, font_sm_, COL_TEAL);
+    } else if (offline_.load()) {
+        draw_text("Offline Mode — Press ZR to scan sdmc:/switch/ & roms/   (R-Stick / tap OFFLINE to switch)", 44, 80, font_sm_, COL_AMBER);
     }
+
+    bool is_off = offline_.load();
+    draw_pill(is_off ? "OFFLINE MODE" : "ONLINE", 1106, 78, font_sm_,
+              is_off ? COL_AMBER_BG : COL_SLATE_BG,
+              is_off ? COL_AMBER : COL_TEAL);
 
     // Cards grid (3 x 2)
     if (filtered_indices_.empty()) {
@@ -1516,9 +1637,11 @@ void AppUI::draw() {
             draw_pill(kind_lbl, cx + 206, cy + 16, font_sm_,
                       g.kind == "recomp" ? COL_TEAL_DIM : COL_SLATE_BG,
                       g.kind == "recomp" ? COL_TEAL : COL_MUTED);
-            if (g.oc_recommended) {
+            if (g.status == "wip") {
+                draw_pill("WIP", cx + 292, cy + 16, font_sm_, COL_AMBER_BG, COL_AMBER);
+            } else if (g.oc_status == "oc") {
                 draw_pill("OC", cx + 292, cy + 16, font_sm_, COL_AMBER_BG, COL_AMBER);
-            } else {
+            } else if (g.oc_status == "no_oc") {
                 draw_pill("NO OC", cx + 292, cy + 16, font_sm_, COL_GREEN_BG, COL_GREEN);
             }
 
@@ -1530,8 +1653,11 @@ void AppUI::draw() {
 
             // Bottom status bar
             bool inst = catalog_.is_installed(g);
+            bool has_req = catalog_.has_verifiable_assets(g);
             bool ready = catalog_.is_rom_ready(g);
-            if (inst && ready) {
+            if (inst && !has_req) {
+                draw_pill("INSTALLED", cx + 14, cy + 212, font_sm_, COL_TEAL_DIM, COL_TEAL);
+            } else if (inst && ready) {
                 draw_pill("READY TO PLAY", cx + 14, cy + 212, font_sm_, COL_GREEN_BG, COL_GREEN);
             } else if (inst && !ready) {
                 draw_pill("NEEDS ASSETS", cx + 14, cy + 212, font_sm_, COL_AMBER_BG, COL_AMBER);
@@ -1556,6 +1682,7 @@ void AppUI::draw() {
 
         const auto& g = catalog_.games()[filtered_indices_[selected_]];
         bool inst = catalog_.is_installed(g);
+        bool has_req = catalog_.has_verifiable_assets(g);
         bool ready = catalog_.is_rom_ready(g);
 
         // Poster + Header
@@ -1564,10 +1691,16 @@ void AppUI::draw() {
         draw_text(g.project + "  •  " + g.repo, 326, 138, font_md_, COL_TEAL, 820);
 
         draw_pill(g.system, 326, 170, font_sm_, COL_SLATE_BG, COL_TEXT);
-        draw_pill(g.oc_recommended ? "OVERCLOCK RECOMMENDED" : "RUNS AT STOCK CLOCKS (NO OC)",
-                  402, 170, font_sm_,
-                  g.oc_recommended ? COL_AMBER_BG : COL_GREEN_BG,
-                  g.oc_recommended ? COL_AMBER : COL_GREEN);
+        if (g.oc_status == "oc") {
+            draw_pill("OVERCLOCK RECOMMENDED", 402, 170, font_sm_, COL_AMBER_BG, COL_AMBER);
+        } else if (g.oc_status == "no_oc") {
+            draw_pill("RUNS AT STOCK CLOCKS (NO OC)", 402, 170, font_sm_, COL_GREEN_BG, COL_GREEN);
+        } else {
+            draw_pill("CLOCKS: CHECK README", 402, 170, font_sm_, COL_SLATE_BG, COL_MUTED);
+        }
+        if (g.status == "wip") {
+            draw_pill("WIP / EARLY PORT", 650, 170, font_sm_, COL_AMBER_BG, COL_AMBER);
+        }
 
         draw_text(g.description, 326, 206, font_md_, COL_MUTED, 820);
 
@@ -1585,17 +1718,22 @@ void AppUI::draw() {
         draw_text("Install Path: " + g.install_dir, 346, 384, font_sm_, COL_MUTED, 780);
 
         // Asset readiness box
-        draw_rect_filled(136, 456, 1008, 86, ready ? COL_GREEN_BG : COL_AMBER_BG);
-        draw_rect_outline(136, 456, 1008, 86, ready ? COL_GREEN : COL_AMBER, 1);
-        draw_text(ready ? "Game Assets Found (Ready to Play)" : "Game Assets Missing (Bring Your Own Copy)",
-                  156, 468, font_md_, ready ? COL_GREEN : COL_AMBER);
+        SDL_Color box_bg = !has_req ? COL_SLATE_BG : (ready ? COL_GREEN_BG : COL_AMBER_BG);
+        SDL_Color box_br = !has_req ? COL_BORDER : (ready ? COL_GREEN : COL_AMBER);
+        SDL_Color box_fg = !has_req ? COL_TEAL : (ready ? COL_GREEN : COL_AMBER);
+        const char* box_hdr = !has_req
+            ? "Game Files & Setup Info (Check Port Requirements)"
+            : (ready ? "Game Assets Found (Ready to Play)" : "Game Assets Missing (Bring Your Own Copy)");
+        draw_rect_filled(136, 456, 1008, 86, box_bg);
+        draw_rect_outline(136, 456, 1008, 86, box_br, 1);
+        draw_text(box_hdr, 156, 468, font_md_, box_fg);
         draw_text(g.required_hint, 156, 500, font_sm_, COL_TEXT, 960);
 
         // Action buttons
         const char* labels[4] = {
-            inst ? "Play" : "Install",
-            inst ? "Update" : "Check GitHub",
-            inst ? "Uninstall" : "Refresh",
+            inst ? "Play" : (offline_.load() ? "Scan SD" : "Install"),
+            offline_.load() ? "Scan ROM" : (inst ? "Update" : "Check GitHub"),
+            inst ? "Uninstall" : (offline_.load() ? "Go Online" : "Refresh"),
             "Back"
         };
         for (int b = 0; b < 4; ++b) {
@@ -1697,8 +1835,8 @@ void AppUI::draw() {
     // Footer
     draw_rect_filled(0, 676, SCREEN_W, 44, COL_TOPBAR);
     draw_text(in_detail_
-        ? "A: Action   B: Back   X: Scan/Verify ROM   Y: Check Release   +: Exit"
-        : "A: Select   X: Search   B: Clear   L/R: Tab   Y: Check   ZR: Scan ROMs   -: Sync   +: Exit",
+        ? "A: Action   B: Back   X: Scan ROM   Y: Check Release   R3: Offline/Online   +: Exit"
+        : "A: Select   X: Search   L/R: Tab   ZR: Scan SD+ROMs   -: Sync   R3: Offline   +: Exit",
         44, 688, font_sm_, COL_MUTED);
     if (!filtered_indices_.empty()) {
         char page_buf[64];

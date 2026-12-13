@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -51,6 +52,8 @@ struct GameEntry {
     std::string description;
     std::string poster_url;
     bool oc_recommended = false;
+    std::string oc_status = "unknown"; // "no_oc", "oc", "unknown"
+    std::string status = "released";   // "released" or "wip"
     bool installable = true;
 
     ReleaseInfo remote;
@@ -68,12 +71,17 @@ public:
     bool load();
     void load_installed_state();
     void save_installed_state() const;
+    int scan_sd_ports();
+    int installed_count() const;
+    std::string load_offline_pref() const;
+    void save_offline_pref(const std::string& pref) const;
     SyncResult sync_remote();
 
     std::vector<GameEntry>& games() { return games_; }
     const std::vector<GameEntry>& games() const { return games_; }
 
     bool is_installed(const GameEntry& g) const;
+    bool has_verifiable_assets(const GameEntry& g) const;
     bool is_rom_ready(const GameEntry& g) const;
     std::string get_nro_path(const GameEntry& g) const;
     std::string get_required_file_path(const GameEntry& g) const;
@@ -86,5 +94,6 @@ public:
 
 private:
     std::vector<GameEntry> games_;
+    mutable std::mutex inst_mtx_;
     std::unordered_map<std::string, InstalledInfo> installed_;
 };

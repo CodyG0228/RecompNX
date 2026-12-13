@@ -29,6 +29,7 @@ int main(int argc, char* argv[]) {
     logger::log("Initializing services...");
 
     socketInitializeDefault();
+    nifmInitialize(NifmServiceType_User);
     romfsInit();
     plInitialize(PlServiceType_User);
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -60,6 +61,7 @@ int main(int argc, char* argv[]) {
     SDL_Quit();
     plExit();
     romfsExit();
+    nifmExit();
     socketExit();
     return 0;
 }

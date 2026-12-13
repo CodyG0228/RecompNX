@@ -144,6 +144,12 @@ bool Catalog::load() {
         g.description = item.value("description", "");
         g.poster_url = item.value("poster_url", "");
         g.oc_recommended = item.value("oc_recommended", false);
+        g.oc_status = item.value("oc_status", "");
+        if (g.oc_status.empty()) {
+            g.oc_status = g.oc_recommended ? "oc" : "unknown";
+        }
+        if (g.oc_status == "oc") g.oc_recommended = true;
+        g.status = item.value("status", "released");
         g.installable = item.value("installable", true);
         if (!g.id.empty() && !g.title.empty()) {
             games_.push_back(std::move(g));
@@ -158,6 +164,7 @@ bool Catalog::load() {
     });
 
     load_installed_state();
+    scan_sd_ports();
     return true;
 }
 
@@ -351,6 +358,7 @@ SyncResult Catalog::sync_remote() {
 }
 
 void Catalog::load_installed_state() {
+    std::lock_guard<std::mutex> lk(inst_mtx_);
     installed_.clear();
     std::ifstream f(STATE_FILE);
     if (!f.is_open()) {
@@ -375,11 +383,16 @@ void Catalog::load_installed_state() {
 }
 
 void Catalog::save_installed_state() const {
+    std::unordered_map<std::string, InstalledInfo> snap;
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        snap = installed_;
+    }
     std::error_code ec;
     fs::create_directories(STATE_DIR, ec);
 
     json j = json::object();
-    for (const auto& [id, info] : installed_) {
+    for (const auto& [id, info] : snap) {
         j[id] = {
             {"version", info.version},
             {"nro_path", info.nro_path}
@@ -389,6 +402,37 @@ void Catalog::save_installed_state() const {
     std::ofstream f(STATE_FILE);
     if (f.is_open()) {
         f << j.dump(2);
+    }
+}
+
+std::string Catalog::load_offline_pref() const {
+    json cfg;
+    if (!read_json_file(CONFIG_FILE, cfg)) {
+        return "auto";
+    }
+    if (cfg.contains("offline_mode")) {
+        if (cfg["offline_mode"].is_boolean()) {
+            return cfg["offline_mode"].get<bool>() ? "offline" : "online";
+        }
+        if (cfg["offline_mode"].is_string()) {
+            std::string v = to_lower_str(cfg["offline_mode"].get<std::string>());
+            if (v == "offline" || v == "online" || v == "auto") return v;
+        }
+    }
+    return "auto";
+}
+
+void Catalog::save_offline_pref(const std::string& pref) const {
+    std::error_code ec;
+    fs::create_directories(STATE_DIR, ec);
+    json cfg = json::object();
+    read_json_file(CONFIG_FILE, cfg);
+    if (!cfg.is_object()) cfg = json::object();
+    if (!cfg.contains("catalog_url")) cfg["catalog_url"] = "";
+    cfg["offline_mode"] = pref;
+    std::ofstream f(CONFIG_FILE);
+    if (f.is_open()) {
+        f << cfg.dump(2);
     }
 }
 
@@ -416,10 +460,13 @@ bool Catalog::is_valid_nro(const std::string& path) {
 }
 
 std::string Catalog::get_nro_path(const GameEntry& g) const {
-    auto it = installed_.find(g.id);
-    if (it != installed_.end() && !it->second.nro_path.empty()) {
-        if (is_valid_nro(it->second.nro_path)) {
-            return it->second.nro_path;
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        auto it = installed_.find(g.id);
+        if (it != installed_.end() && !it->second.nro_path.empty()) {
+            if (is_valid_nro(it->second.nro_path)) {
+                return it->second.nro_path;
+            }
         }
     }
     std::string fallback = g.install_dir + "/" + g.nro_name;
@@ -453,6 +500,10 @@ bool Catalog::is_installed(const GameEntry& g) const {
     return !get_nro_path(g).empty();
 }
 
+bool Catalog::has_verifiable_assets(const GameEntry& g) const {
+    return g.rom_format == "gc_disc" || !g.required_file.empty();
+}
+
 bool Catalog::is_rom_ready(const GameEntry& g) const {
     if (g.rom_format == "gc_disc") {
         std::error_code ec;
@@ -478,19 +529,161 @@ bool Catalog::is_rom_ready(const GameEntry& g) const {
 }
 
 std::string Catalog::get_installed_version(const GameEntry& g) const {
-    auto it = installed_.find(g.id);
-    if (it != installed_.end()) {
-        return it->second.version;
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        auto it = installed_.find(g.id);
+        if (it != installed_.end() && is_valid_nro(it->second.nro_path)) {
+            return it->second.version;
+        }
     }
-    return is_installed(g) ? "installed" : "";
+    return is_installed(g) ? "local" : "";
+}
+
+int Catalog::installed_count() const {
+    int count = 0;
+    for (const auto& g : games_) {
+        if (is_installed(g)) count++;
+    }
+    return count;
+}
+
+int Catalog::scan_sd_ports() {
+    std::error_code ec;
+    if (!fs::exists("sdmc:/switch", ec)) return 0;
+
+    static const std::unordered_set<std::string> IGNORED_DIRS = {
+        "recompnx", ".overlays", "retroarch", "hbmenu", "ftpd",
+        "tinfoil", "dbi", "goldleaf", "awoo-installer", "aio-switch-updater",
+        "jksv", "checkpoint", "goldtree", "nx-shell", "hekate"
+    };
+    static const std::unordered_set<std::string> GENERIC_NROS = {
+        "boot.nro", "launcher.nro", "game.nro", "switch.nro", "hbmenu.nro", "main.nro"
+    };
+
+    std::unordered_map<std::string, std::vector<std::string>> by_file_lower;
+    std::unordered_map<std::string, std::vector<std::string>> by_dir_lower;
+
+    for (auto it = fs::directory_iterator("sdmc:/switch", ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (it->is_regular_file(ec)) {
+            if (to_lower_str(it->path().extension().string()) == ".nro") {
+                std::string p = it->path().string();
+                if (is_valid_nro(p)) {
+                    by_file_lower[to_lower_str(it->path().filename().string())].push_back(p);
+                }
+            }
+        } else if (it->is_directory(ec)) {
+            std::string dname = to_lower_str(it->path().filename().string());
+            if (IGNORED_DIRS.count(dname)) continue;
+            for (auto sub = fs::directory_iterator(it->path(), ec); !ec && sub != fs::directory_iterator(); sub.increment(ec)) {
+                if (ec) break;
+                if (sub->is_regular_file(ec) && to_lower_str(sub->path().extension().string()) == ".nro") {
+                    std::string p = sub->path().string();
+                    if (is_valid_nro(p)) {
+                        by_file_lower[to_lower_str(sub->path().filename().string())].push_back(p);
+                        by_dir_lower[dname].push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    int newly_found = 0;
+    std::unordered_set<std::string> claimed_paths;
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        for (const auto& [id, info] : installed_) {
+            if (!info.nro_path.empty()) claimed_paths.insert(to_lower_str(info.nro_path));
+        }
+    }
+
+    for (const auto& g : games_) {
+        std::string existing = get_nro_path(g);
+        if (!existing.empty()) {
+            claimed_paths.insert(to_lower_str(existing));
+            bool has_rec = false;
+            {
+                std::lock_guard<std::mutex> lk(inst_mtx_);
+                has_rec = (installed_.find(g.id) != installed_.end());
+            }
+            if (!has_rec) {
+                std::lock_guard<std::mutex> lk(inst_mtx_);
+                installed_[g.id] = InstalledInfo{"local", existing};
+                newly_found++;
+            }
+            continue;
+        }
+
+        std::string matched;
+        std::string target_dir = to_lower_str(fs::path(g.install_dir).filename().string());
+        std::string proj_low = to_lower_str(g.project);
+        std::string nro_low = to_lower_str(g.nro_name);
+
+        // 1. Check matching subfolder under sdmc:/switch/<dir>
+        for (const std::string& dcand : {target_dir, proj_low, to_lower_str(g.id)}) {
+            if (dcand.empty()) continue;
+            auto dit = by_dir_lower.find(dcand);
+            if (dit != by_dir_lower.end() && !dit->second.empty()) {
+                for (const std::string& p : dit->second) {
+                    if (claimed_paths.count(to_lower_str(p))) continue;
+                    if (!nro_low.empty() && to_lower_str(fs::path(p).filename().string()) == nro_low) {
+                        matched = p;
+                        break;
+                    }
+                }
+                if (matched.empty() && dit->second.size() == 1 && !claimed_paths.count(to_lower_str(dit->second[0]))) {
+                    matched = dit->second[0];
+                }
+                if (!matched.empty()) break;
+            }
+        }
+
+        // 2. Check non-generic .nro filename anywhere in sdmc:/switch/ or depth-1 folders
+        if (matched.empty()) {
+            for (const std::string& fcand : {nro_low, to_lower_str(sanitize_slug(g.project) + ".nro"), to_lower_str(g.id + ".nro")}) {
+                if (fcand.size() <= 4 || GENERIC_NROS.count(fcand)) continue;
+                auto fit = by_file_lower.find(fcand);
+                if (fit != by_file_lower.end()) {
+                    for (const std::string& p : fit->second) {
+                        if (!claimed_paths.count(to_lower_str(p))) {
+                            matched = p;
+                            break;
+                        }
+                    }
+                    if (!matched.empty()) break;
+                }
+            }
+        }
+
+        if (!matched.empty()) {
+            claimed_paths.insert(to_lower_str(matched));
+            {
+                std::lock_guard<std::mutex> lk(inst_mtx_);
+                installed_[g.id] = InstalledInfo{"local", matched};
+            }
+            newly_found++;
+            logger::log("Auto-discovered local SD port: " + g.id + " -> " + matched);
+        }
+    }
+
+    if (newly_found > 0) {
+        save_installed_state();
+    }
+    return newly_found;
 }
 
 void Catalog::mark_installed(const std::string& id, const std::string& version, const std::string& nro_path) {
-    installed_[id] = InstalledInfo{version, nro_path};
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        installed_[id] = InstalledInfo{version, nro_path};
+    }
     save_installed_state();
 }
 
 void Catalog::mark_uninstalled(const std::string& id) {
-    installed_.erase(id);
+    {
+        std::lock_guard<std::mutex> lk(inst_mtx_);
+        installed_.erase(id);
+    }
     save_installed_state();
 }

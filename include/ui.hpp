@@ -76,6 +76,11 @@ private:
     void start_self_update_check();
     void start_self_update();
 
+    bool detect_switch_online() const;
+    void refresh_offline_state();
+    void toggle_offline_mode();
+    void start_scan_sd_ports();
+
     void start_fetch_release(int game_idx);
     void start_install_game(int game_idx);
     void start_download_missing_assets();
@@ -136,4 +141,8 @@ private:
 
     MissingAssetsPrompt missing_prompt_;
     std::unordered_map<std::string, bool> dismissed_missing_;
+
+    std::string offline_pref_ = "auto";
+    std::atomic<bool> offline_{false};
+    std::atomic<bool> need_refilter_{false};
 };
